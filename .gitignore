@@ -1,0 +1,25 @@
+# Python & Jupyter
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.venv/
+venv/
+
+# Dữ liệu nặng & Video
+*.mp4
+*.avi
+*.mkv
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.parquet
+data/videos/
+hf_cache/
+hf_dl/
+
+# File dự đoán thô kích thước lớn (chỉ giữ results/summary/)
+results/raw_predictions/*.csv
+*.pth
+*.safetensors
