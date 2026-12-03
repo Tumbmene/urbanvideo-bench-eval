@@ -1,4 +1,5 @@
 import argparse
+import glob
 import heapq
 import json
 import os
@@ -13,6 +14,43 @@ import torch.nn.functional as F
 from PIL import Image
 from tqdm import tqdm
 from transformers import CLIPModel, CLIPProcessor
+
+
+def resolve_parquet_path(default_path: str) -> str:
+    """Tự động tìm MCQ.parquet trong repo, /tmp hoặc cache Hugging Face."""
+    if os.path.exists(default_path):
+        return default_path
+
+    search_roots = [
+        ".",
+        "/tmp",
+        "/root/.cache/huggingface",
+        os.path.expanduser("~/.cache/huggingface"),
+    ]
+    for root in search_roots:
+        if os.path.exists(root):
+            hits = glob.glob(os.path.join(root, "**", "MCQ.parquet"), recursive=True)
+            if hits:
+                return hits[0]
+
+    from huggingface_hub import hf_hub_download
+
+    return hf_hub_download(
+        repo_id="EmbodiedCity/UrbanVideo-Bench",
+        filename="MCQ.parquet",
+        repo_type="dataset",
+    )
+
+
+def resolve_split_path(default_path: str) -> str:
+    """Tự động tìm file split (vd: subset_1000.txt) trong thư mục repo."""
+    if os.path.exists(default_path):
+        return default_path
+
+    hits = glob.glob(os.path.join(".", "**", os.path.basename(default_path)), recursive=True)
+    if hits:
+        return hits[0]
+    return default_path
 
 
 def extract_all_frames_rolling(video_path: str, tmp_dir: str) -> list[Path]:
@@ -140,146 +178,6 @@ def ktv_select_keyframes(
     text_inputs = processor(
         text=[question], return_tensors="pt", truncation=True, max_length=77
     ).to(device)
-    text_feat = F.normalize(model.get_text_features(**text_inputs).float(), dim=-1)  # [1, D]
-
-    cls_gpu = cand_cls.to(device).float()
-    patches_gpu = cand_patches.to(device).float()  # [M, N_p, D]
-
-    # Điểm ngữ nghĩa KTV chuẩn hóa về [0, 1]
-    raw_scores = (cls_gpu @ text_feat.T).squeeze(-1).cpu().numpy()
-    lo, hi = float(raw_scores.min()), float(raw_scores.max())
-    if hi - lo < 1e-8:
-        scores = np.ones_like(raw_scores)
-    else:
-        scores = (raw_scores - lo) / (hi - lo) + 1e-4
-
-    # Chọn tham lam 32 frame và phạt giảm điểm các frame có patch giống frame vừa chọn
-    m = len(cand_indices)
-    selected_pos = []
-    remaining = set(range(m))
-
-    for _ in range(target_k):
-        best_pos = max(remaining, key=lambda p: scores[p])
-        selected_pos.append(best_pos)
-        remaining.remove(best_pos)
-
-        if not remaining:
-            break
-
-        # Tính tương đồng patch trung bình giữa ứng viên còn lại và frame vừa chọn
-        ref_patch = patches_gpu[best_pos].unsqueeze(0)  # [1, N_p, D]
-        patch_sim = (patches_gpu * ref_patch).sum(dim=-1).mean(dim=-1).clamp(0.0, 0.99).cpu().numpy()
-        penalty = 1.0 - np.power(patch_sim, gamma)
-        scores = scores * penalty
-
-    return sorted(cand_indices[p] for p in selected_pos)
-
-
-def save_json_atomic(data: dict, output_path: str):
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = f"{output_path}.tmp"
-    with open(tmp_out, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp_out, output_path)
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--parquet", default="data/MCQ.parquet")
-    parser.add_argument("--split-file", default="data/subset_1000.txt")
-    parser.add_argument("--video-dir", default="/tmp/all_videos")
-    parser.add_argument("--tmp-frames-dir", default="/tmp/moprune_rolling_tmp")
-    parser.add_argument("--output", default="data/selections/ktv-moprune_32f.json")
-    parser.add_argument("--candidates", type=int, default=128, help="Số frame giữ lại sau MoPrune")
-    parser.add_argument("--target-k", type=int, default=32, help="Số frame cuối cùng đưa vào VLM")
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--clip-model", default="openai/clip-vit-large-patch14")
-    args = parser.parse_args()
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    df = pd.read_parquet(args.parquet)
-    with open(args.split_file, encoding="utf-8") as f:
-        target_qids = set(x.strip() for x in f if x.strip())
-
-    df = df[df["Question_id"].astype(str).isin(target_qids)].copy()
-    vid_col = "video_id" if "video_id" in df.columns else "video"
-    q_col = "question" if "question" in df.columns else "Question"
-
-    results = {}
-    if os.path.exists(args.output):
-        with open(args.output, encoding="utf-8") as f:
-            results = json.load(f)
-
-    processor = CLIPProcessor.from_pretrained(args.clip_model)
-    model = CLIPModel.from_pretrained(args.clip_model).to(device).eval()
-
-    grouped = list(df.groupby(vid_col))
-    processed_vids = 0
-
-    for vid_raw, group_df in tqdm(grouped, desc="Rolling MoPrune -> KTV"):
-        # Kiểm tra xem toàn bộ câu hỏi của video này đã chạy xong chưa
-        pending_rows = [
-            row for _, row in group_df.iterrows() if str(row["Question_id"]) not in results
-        ]
-        if not pending_rows:
-            continue
-
-        vid_str = str(vid_raw)
-        vid_file = vid_str if vid_str.endswith(".mp4") else f"{vid_str}.mp4"
-        video_path = os.path.join(args.video_dir, vid_file)
-        if not os.path.exists(video_path):
-            continue
-
-        cur_tmp_dir = os.path.join(args.tmp_frames_dir, Path(vid_str).stem)
-        try:
-            # Giai đoạn 1: Tách cuốn chiếu 100% khung hình gốc
-            frame_paths = extract_all_frames_rolling(video_path, cur_tmp_dir)
-            total_n = len(frame_paths)
-            if total_n == 0:
-                continue
-
-            if total_n <= args.target_k:
-                base_indices = list(range(total_n))
-                for row in pending_rows:
-                    results[str(row["Question_id"])] = base_indices
-            else:
-                # Trích xuất đặc trưng toàn cục + patch cho 100% frame
-                cls_feats, patch_feats = encode_video_frames(
-                    frame_paths, model, processor, device, batch_size=args.batch_size
-                )
-
-                # Giai đoạn 2 - Nhịp 1: MoPrune cắt tỉa các frame đứng yên trùng lặp
-                cand_indices = moprune_filter_candidates(
-                    patch_feats, target_candidates=args.candidates
-                )
-                cand_cls = cls_feats[cand_indices]
-                cand_patches = patch_feats[cand_indices]
-
-                # Giai đoạn 2 - Nhịp 2: KTV chấm điểm câu hỏi & chốt 32 frame
-                for row in pending_rows:
-                    qid = str(row["Question_id"])
-                    question = str(row[q_col] or "")
-                    results[qid] = ktv_select_keyframes(
-                        cand_indices=cand_indices,
-                        cand_cls=cand_cls,
-                        cand_patches=cand_patches,
-                        question=question,
-                        model=model,
-                        processor=processor,
-                        device=device,
-                        target_k=args.target_k,
-                    )
-        finally:
-            # Xóa ngay thư mục ảnh tạm của video này để giữ ổ cứng luôn sạch
-            shutil.rmtree(cur_tmp_dir, ignore_errors=True)
-
-        processed_vids += 1
-        if processed_vids % 10 == 0:
-            save_json_atomic(results, args.output)
-
-    save_json_atomic(results, args.output)
-    print(f"Hoàn tất: đã lưu {len(results)} câu hỏi vào {args.output}")
-
-
-if __name__ == "__main__":
-    main()
+    text_out = model.get_text_features(**text_inputs)
+    if not isinstance(text_out, torch.Tensor):
+        text_out = text_out.pooler_output
